@@ -58,6 +58,9 @@ class DatasetIterator:
         except StopIteration:
             self._exhausted = True
             raise
+        except BaseException:
+            self.close()
+            raise
         self.num_yielded += 1
         return item
 
@@ -90,11 +93,14 @@ class DatasetIterator:
                 stage.resume_after_snapshot()
 
     def close(self) -> None:
-        """Stop any background stages when ending an iterator early."""
+        """Close owned stages and source when ending an iterator early."""
         for stage in reversed(self.stages):
             close = getattr(stage, "close", None)
             if close is not None:
                 close()
+        close = getattr(self.source, "close", None)
+        if close is not None:
+            close()
 
     def load_state_dict(self, state: object) -> None:
         """Restore live source and stage state.

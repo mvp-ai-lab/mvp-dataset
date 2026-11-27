@@ -10,6 +10,7 @@ import pytest
 
 from mvp_dataset import Dataset, RuntimeContext
 from mvp_dataset.core.iterator import DatasetIterator
+from mvp_dataset.core.stages.prefetch import AssemblyPrefetch
 
 from .helpers import build_records, write_jsonl_file, write_lance_dataset
 
@@ -49,6 +50,50 @@ class _PairAssembler:
 
 def _make_pair_assembler(_context: RuntimeContext) -> _PairAssembler:
     return _PairAssembler()
+
+
+@pytest.mark.parametrize("mode", ["validation_error", "write_error", "success"])
+def test_snapshot_prefetch_closes_upstream_on_every_exit(tmp_path, monkeypatch, mode):
+    from mvp_dataset.sources.snapshot import materialize
+
+    instances = []
+    original = materialize.DatasetIterator
+
+    def capture(*args, **kwargs):
+        stream = original(*args, **kwargs)
+        instances.append(stream)
+        return stream
+
+    def fail_write(*args, **kwargs):
+        raise RuntimeError("snapshot write failed")
+
+    monkeypatch.setattr(materialize, "DatasetIterator", capture)
+    monkeypatch.setattr(materialize, "SNAPSHOT_WRITE_BATCH_SIZE", 1)
+    source = write_jsonl_file(tmp_path, build_records(count=20))
+    dataset = Dataset.from_source("jsonl", source, shuffle_mode="none").assemble(
+        _make_pair_assembler, prefetch=AssemblyPrefetch(max_samples=1, max_bytes=1, output_bytes=len)
+    )
+    if mode == "validation_error":
+        dataset = dataset.map(lambda sample: sample["values"])
+    elif mode == "write_error":
+        monkeypatch.setattr(materialize.lance, "write_dataset", fail_write)
+    try:
+        if mode == "validation_error":
+            with pytest.raises(TypeError, match="expected dict sample"):
+                list(dataset.snapshot())
+        elif mode == "write_error":
+            with pytest.raises(RuntimeError, match="snapshot write failed"):
+                list(dataset.snapshot())
+        else:
+            assert len(list(dataset.snapshot())) == 10
+        assert len(instances) == 1
+        producer = instances[0].stages[0]
+        assert producer.thread is not None
+        assert producer.closed
+        assert not producer.thread.is_alive()
+    finally:
+        for stream in instances:
+            stream.close()
 
 
 def test_snapshot_is_lazy_and_reuses_cache(tmp_path, monkeypatch) -> None:

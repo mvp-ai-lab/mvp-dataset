@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import pytest
 
 from mvp_dataset import Consumer, Dataset, RuntimeContext, TorchLoader
+from mvp_dataset.core.stages.prefetch import AssemblyPrefetch
 
 from .helpers import build_records, write_parquet_file
 
@@ -123,6 +124,95 @@ class PairSumAssembler:
 
 def build_pair_sum_assembler(_context: RuntimeContext) -> PairSumAssembler:
     return PairSumAssembler()
+
+
+def test_replacing_iterator_closes_previous_background_stage(tmp_path) -> None:
+    dataset = _build_parquet_dataset(tmp_path, build_records(count=20)).assemble(
+        build_pair_sum_assembler, prefetch=AssemblyPrefetch(max_samples=1, max_bytes=1, output_bytes=len)
+    )
+    first = iter(dataset)
+    second = None
+    try:
+        assert next(first)["sum_value"] == 1
+        stage = first.stages[-1]
+        assert stage.thread.is_alive()
+        second = iter(dataset)
+        assert stage.closed
+        assert not stage.thread.is_alive()
+        with pytest.raises(StopIteration):
+            next(first)
+        assert next(second)["sum_value"] == 1
+    finally:
+        first.close()
+        if second is not None:
+            second.close()
+
+
+@pytest.mark.parametrize("exit_mode", ["early", "exhausted", "push_error", "finish_error", "upstream_error"])
+def test_consume_closes_background_stages_on_every_exit(tmp_path, monkeypatch, exit_mode) -> None:
+    from mvp_dataset.core import dataset as dataset_module
+
+    instances = []
+    original = dataset_module.DatasetIterator
+
+    def capture(*args, **kwargs):
+        stream = original(*args, **kwargs)
+        instances.append(stream)
+        return stream
+
+    class Consumer:
+        def push(self, item):
+            if exit_mode == "push_error":
+                raise ValueError("push failed")
+            return exit_mode != "early"
+
+        def finish(self):
+            assert all(not stream.stages[0].thread.is_alive() for stream in instances)
+            if exit_mode == "finish_error":
+                raise ValueError("finish failed")
+            return "done"
+
+    def fail_upstream(item):
+        raise ValueError("upstream failed")
+
+    monkeypatch.setattr(dataset_module, "DatasetIterator", capture)
+    dataset = _build_parquet_dataset(tmp_path, build_records(count=20)).assemble(
+        build_pair_sum_assembler, prefetch=AssemblyPrefetch(max_samples=1, max_bytes=1, output_bytes=len)
+    )
+    if exit_mode == "upstream_error":
+        dataset = dataset.map(fail_upstream)
+    if exit_mode.endswith("error"):
+        with pytest.raises(ValueError, match="failed"):
+            dataset.consume(lambda _: Consumer())
+    else:
+        assert dataset.consume(lambda _: Consumer()) == "done"
+    assert len(instances) == 1
+    stage = instances[0].stages[0]
+    assert stage.closed
+    assert not stage.thread.is_alive()
+
+
+@pytest.mark.parametrize("saved_count,restored_count", [(0, 2), (2, 0), (1, 3), (3, 1)])
+@pytest.mark.parametrize("drop_last", [False, True])
+def test_prefetch_pipeline_checkpoint_restores_stateful_tail(tmp_path, saved_count, restored_count, drop_last) -> None:
+    source = _build_parquet_dataset(tmp_path, build_records(count=13)).shuffle(buffer_size=3)
+
+    def build(count):
+        prefetch = AssemblyPrefetch(max_samples=count, max_bytes=1, output_bytes=len) if count else None
+        return source.assemble(build_pair_sum_assembler, drop_last=drop_last, prefetch=prefetch).batch(2)
+
+    dataset = build(saved_count)
+    stream = iter(dataset)
+    try:
+        next(stream)
+        checkpoint = pickle.loads(pickle.dumps(dataset.state_dict()))
+        expected = list(stream)
+    finally:
+        stream.close()
+    restored_dataset = build(restored_count)
+    assert restored_dataset.identity() == dataset.identity()
+    restored_dataset.load_state_dict(checkpoint)
+    assert list(restored_dataset) == expected
 
 
 def test_map_select_batch_unbatch_pipeline(tmp_path) -> None:

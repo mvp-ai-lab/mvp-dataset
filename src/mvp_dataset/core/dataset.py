@@ -190,8 +190,7 @@ class Dataset(TorchIterableDataset):
         Args:
             factory: Callable that builds a fresh assembler for the runtime context.
             drop_last: Whether to discard the final incomplete batch.
-            prefetch: Optional bounded background assembly. Upstream state must
-                support resume and be owned exclusively by this stage.
+            prefetch: Optional background assembly with count and byte thresholds.
 
         Returns:
             A new object with the assemble stage appended."""
@@ -284,14 +283,20 @@ class Dataset(TorchIterableDataset):
 
         context = RuntimeContext.from_runtime(base=self.context)
         consumer = factory(context)
-        for item in DatasetIterator(self, context=context):
-            if consumer.push(item) is False:
-                break
+        iterator = DatasetIterator(self, context=context)
+        try:
+            for item in iterator:
+                if consumer.push(item) is False:
+                    break
+        finally:
+            iterator.close()
         return consumer.finish()
 
     def __iter__(self) -> Iterator[object]:
         """Materialize and run the full lazy pipeline."""
         warn_if_iterator_replaced(self._active_iter)
+        if self._active_iter is not None:
+            self._active_iter.close()
         iterator = DatasetIterator(self)
         object.__setattr__(self, "_active_iter", iterator)
         return iterator

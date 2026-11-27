@@ -1,58 +1,40 @@
-"""Bounded background assembly using the ordinary assemble resume format."""
+"""Assembly prefetch thresholds using the ordinary assemble resume format."""
 
 from __future__ import annotations
 
 import threading
 from collections import deque
 from collections.abc import Callable
-from copy import deepcopy
 from dataclasses import dataclass
-
-
-def _prefix_state(upstream):
-    states = []
-    node = upstream
-    while node is not None:
-        states.append((node, deepcopy(node.state_dict())))
-        node = getattr(node, "upstream", None)
-    return states
-
-
-def _restore_prefix(states):
-    for node, state in reversed(states):
-        node.load_state_dict(state)
 
 
 @dataclass(frozen=True, slots=True)
 class AssemblyPrefetch:
-    """Limit speculative inputs and retained assembled outputs per iterator.
+    """Limit the number and retained bytes of prefetched assemblies per iterator.
 
-    Size callbacks must return bytes. These limits cover retained future outputs
-    and admitted raw inputs; native assembly may allocate transient memory. The
-    assembler and upstream must support resume and exclusive thread ownership.
+    The producer waits before reading another input when either limit is reached.
+    ``output_bytes`` measures a complete input's outputs, so the last assembly
+    can exceed ``max_bytes``. Current consumer outputs, assembler internal state
+    and transient allocations are excluded; this is not a total memory limit.
     Performance options are excluded from stage identity and checkpoint format.
     """
 
     max_samples: int
     max_bytes: int
-    input_bytes: Callable[[object], int]
     output_bytes: Callable[[list[object]], int]
-    max_input_bytes: int
 
     def __post_init__(self) -> None:
         """Reject unbounded or unusable prefetch configurations."""
-        if self.max_samples < 1 or self.max_bytes < 1 or self.max_input_bytes < 1:
+        if self.max_samples < 1 or self.max_bytes < 1:
             raise ValueError("Assembly prefetch limits must be positive")
-        if not callable(self.input_bytes) or not callable(self.output_bytes):
-            raise TypeError("Assembly prefetch requires input/output byte counters")
+        if not callable(self.output_bytes):
+            raise TypeError("Assembly prefetch requires an output byte counter")
 
 
 class _PrefetchAssembleIterator:
     """Assemble complete future inputs while downstream consumes current outputs."""
 
     def __init__(self, base, config):
-        if config.max_samples < 1 or config.max_bytes < 1 or config.max_input_bytes < 1:
-            raise ValueError("Lookahead cache limits must be positive")
         self.base = base
         self.upstream = base.upstream
         self.config = config
@@ -63,7 +45,6 @@ class _PrefetchAssembleIterator:
         self.busy = False
         self.paused = False
         self.closed = False
-        self.deferred = False
         self.finished = False
         self.finish_done = False
         self.error = None
@@ -79,50 +60,30 @@ class _PrefetchAssembleIterator:
 
     def start(self):
         if self.thread is None and not self.finished:
-            self.thread = threading.Thread(target=self.produce, name="sample-lookahead", daemon=True)
+            self.thread = threading.Thread(target=self.produce, name="assembly-prefetch", daemon=True)
             self.thread.start()
 
     def produce(self):
         while True:
             with self.cv:
-                while not self.closed and (self.paused or self.deferred or len(self.ready) >= self.config.max_samples):
+                while not self.closed and (
+                    self.paused or len(self.ready) >= self.config.max_samples
+                    or self.cached_bytes >= self.config.max_bytes
+                ):
                     self.cv.wait()
                 if self.closed:
                     return
                 self.busy = True
-            saved = None
             try:
-                saved = _prefix_state(self.upstream)
-                assembly_state = deepcopy(self.base.assembler.state_dict())
                 row = next(self.upstream)
-                raw_bytes = self.config.input_bytes(row)
-                if not isinstance(raw_bytes, int) or raw_bytes < 0:
-                    raise ValueError("Assembly input byte counter must return a non-negative integer")
-                with self.cv:
-                    remaining_bytes = self.config.max_bytes - self.cached_bytes
-                if raw_bytes > self.config.max_input_bytes or remaining_bytes <= 0:
-                    outputs = None
-                    size = 0
-                else:
-                    outputs = list(self.base.assembler.push(row))
-                    size = self.config.output_bytes(outputs)
-                    if not isinstance(size, int) or size < 0:
-                        raise ValueError("Assembly output byte counter must return a non-negative integer")
-                if outputs is None or size > remaining_bytes:
-                    # An oversized document belongs to the normal synchronous
-                    # path. Restore its raw cursor and retain no speculative row
-                    # or token arrays, so disabling this stage can still resume.
-                    _restore_prefix(saved)
-                    self.base.assembler.load_state_dict(assembly_state)
-                    del row, outputs, saved
-                    with self.cv:
-                        self.deferred = True
-                        self.busy = False
-                        self.cv.notify_all()
-                    continue
-                del row, saved
+                outputs = list(self.base.assembler.push(row))
+                size = self.config.output_bytes(outputs)
+                if not isinstance(size, int) or size < 0:
+                    raise ValueError("Assembly output byte counter must return a non-negative integer")
+                del row
                 with self.cv:
                     self.ready.append((outputs, size))
+                    del outputs
                     self.cached_bytes += size
                     self.busy = False
                     self.cv.notify_all()
@@ -151,9 +112,10 @@ class _PrefetchAssembleIterator:
             self.restored_pending = False
         self.start()
         while not self.base.pending_outputs:
-            fallback = False
+            error = None
+            finish = False
             with self.cv:
-                while (not self.ready and not self.deferred and not self.finished
+                while (not self.ready and not self.finished
                        and self.error is None and not self.closed):
                     self.cv.wait()
                 if self.closed:
@@ -164,20 +126,21 @@ class _PrefetchAssembleIterator:
                     self.base.pending_outputs = chunks
                     self.cv.notify_all()
                 elif self.error is not None:
-                    raise self.error
-                elif self.deferred:
-                    fallback = True
+                    error, self.error = self.error, None
                 else:
                     if self.finish_done:
                         raise StopIteration
-                    self.base.pending_outputs = list(self.base.assembler.finish(drop_last=self.base.drop_last))
                     self.finish_done = True
-            if fallback:
-                row = next(self.upstream)
-                self.base.pending_outputs = list(self.base.assembler.push(row))
-                with self.cv:
-                    self.deferred = False
-                    self.cv.notify_all()
+                    finish = True
+            if error is not None:
+                self.close()
+                raise error
+            if finish:
+                try:
+                    self.base.pending_outputs = list(self.base.assembler.finish(drop_last=self.base.drop_last))
+                except BaseException:
+                    self.close()
+                    raise
         return self.base.pending_outputs.pop(0)
 
     def pause_for_snapshot(self):
@@ -193,18 +156,22 @@ class _PrefetchAssembleIterator:
 
     def state_dict(self):
         with self.cv:
-            if self.error is not None:
-                raise self.error
-            if self.busy:
-                raise RuntimeError("Pause sample lookahead before taking a pipeline checkpoint")
-            pending = list(self.base.pending_outputs)
-            for chunks, _ in self.ready:
-                pending.extend(chunks)
-            return {
-                "assembler_state": self.base.assembler.state_dict(),
-                "pending_outputs": pending,
-                "finished": self.finished and self.finish_done,
-            }
+            error, self.error = self.error, None
+            if error is None:
+                if self.closed:
+                    raise RuntimeError("Cannot checkpoint a closed assembly prefetch stage")
+                if self.busy:
+                    raise RuntimeError("Pause assembly prefetch before taking a pipeline checkpoint")
+                pending = list(self.base.pending_outputs)
+                for chunks, _ in self.ready:
+                    pending.extend(chunks)
+                return {
+                    "assembler_state": self.base.assembler.state_dict(),
+                    "pending_outputs": pending,
+                    "finished": self.finished and self.finish_done,
+                }
+        self.close()
+        raise error
 
     def load_state_dict(self, state):
         if self.thread is not None and self.thread.is_alive():
@@ -217,7 +184,6 @@ class _PrefetchAssembleIterator:
         self.busy = False
         self.paused = False
         self.closed = False
-        self.deferred = False
         self.error = None
         self.finished = self.base.finished
         self.finish_done = self.base.finished
