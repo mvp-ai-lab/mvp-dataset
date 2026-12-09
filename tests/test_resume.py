@@ -757,6 +757,57 @@ def test_handle_state_dict_is_fresh_after_iterator_exhausts(tmp_path) -> None:
     assert dataset.state_dict()["state"] is None
 
 
+def test_handle_state_dict_preserves_loaded_state_before_iteration(tmp_path) -> None:
+    """A checkpoint taken after resume but before iteration must keep the data cursor."""
+    build_dataset = _source_factory(tmp_path, "jsonl")
+    dataset = build_dataset()
+    iterator = iter(dataset)
+    consumed = _consume(iterator, 3)
+    saved = dataset.state_dict()
+    continued = _remaining(iterator)
+
+    resumed = build_dataset()
+    resumed.load_state_dict(saved)
+    # A startup hook may checkpoint again before training creates its iterator.
+    resaved = resumed.state_dict()
+
+    assert resaved == saved
+    restarted = build_dataset()
+    restarted.load_state_dict(resaved)
+    assert _remaining(iter(restarted)) == continued
+    assert consumed + continued == _remaining(iter(build_dataset()))
+
+
+def test_handle_repeated_state_dict_before_iteration_is_stable(tmp_path) -> None:
+    """Repeated startup checkpoints must not drift or clear the pending cursor."""
+    build_dataset = _source_factory(tmp_path, "jsonl")
+    iterator = iter(build_dataset())
+    _consume(iterator, 4)
+    saved = iterator.state_dict()
+    continued = _remaining(iterator)
+
+    resumed = build_dataset()
+    resumed.load_state_dict(saved)
+    for _ in range(3):
+        assert resumed.state_dict() == saved
+
+    assert _remaining(iter(resumed)) == continued
+
+
+def test_handle_state_dict_is_fresh_after_resumed_iterator_exhausts(tmp_path) -> None:
+    """Once a resumed pipeline finishes, the next checkpoint must mean start over."""
+    build_dataset = _source_factory(tmp_path, "jsonl")
+    iterator = iter(build_dataset())
+    _consume(iterator, 3)
+    saved = iterator.state_dict()
+
+    resumed = build_dataset()
+    resumed.load_state_dict(saved)
+    _remaining(iter(resumed))
+
+    assert resumed.state_dict()["state"] is None
+
+
 class _ListLogger:
     def __init__(self) -> None:
         self.messages: list[str] = []
