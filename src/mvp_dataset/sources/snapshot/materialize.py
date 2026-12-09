@@ -116,19 +116,22 @@ def _build_snapshot_part(
         raise RuntimeError(msg)
     output_path = root / SNAPSHOT_LANCE_DIRECTORY
     stream = DatasetIterator(upstream, context=context)
-    first_rows = _read_rows(stream, SNAPSHOT_WRITE_BATCH_SIZE)
+    try:
+        first_rows = _read_rows(stream, SNAPSHOT_WRITE_BATCH_SIZE)
 
-    if not first_rows:
-        table = pa.table({SNAPSHOT_EMPTY_COLUMN: pa.array([], type=pa.bool_())})
-        dataset = lance.write_dataset(table, str(output_path), mode="create")
-    else:
-        field_names = _field_names(first_rows)
-        first_batch = _record_batch(first_rows, field_names=field_names)
-        reader = pa.RecordBatchReader.from_batches(
-            first_batch.schema,
-            _record_batches(stream, first_batch, field_names=field_names),
-        )
-        dataset = lance.write_dataset(reader, str(output_path), mode="create")
+        if not first_rows:
+            table = pa.table({SNAPSHOT_EMPTY_COLUMN: pa.array([], type=pa.bool_())})
+            dataset = lance.write_dataset(table, str(output_path), mode="create")
+        else:
+            field_names = _field_names(first_rows)
+            first_batch = _record_batch(first_rows, field_names=field_names)
+            reader = pa.RecordBatchReader.from_batches(
+                first_batch.schema,
+                _record_batches(stream, first_batch, field_names=field_names),
+            )
+            dataset = lance.write_dataset(reader, str(output_path), mode="create")
+    finally:
+        stream.close()
 
     files = tuple(sorted(path.relative_to(root).as_posix() for path in output_path.rglob("*") if path.is_file()))
     return CacheBuildResult.from_files(

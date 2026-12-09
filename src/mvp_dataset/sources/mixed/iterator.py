@@ -65,6 +65,11 @@ class _MixedSourceIterator:
 
             return self._annotate_sample(sample, state.spec.name)
 
+    def close(self) -> None:
+        """Close all owned child iterators and their background stages."""
+        for state in self._source_states:
+            state.iterator.close()
+
     def state_dict(self) -> dict[str, object]:
         """Return the resumable state for this object."""
         return {

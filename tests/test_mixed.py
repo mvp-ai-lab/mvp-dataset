@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import pickle
+
 import pytest
 
 from mvp_dataset import Dataset, RuntimeContext
+from mvp_dataset.core.stages.prefetch import AssemblyPrefetch, _PrefetchAssembleIterator
 
 from .helpers import write_jsonl_file, write_parquet_file
 
@@ -13,6 +16,113 @@ def _records(prefix: str, count: int) -> list[dict[str, object]]:
 
 def _ids(stream) -> list[str]:
     return [str(sample["id"]) for sample in stream]
+
+
+class _PassThroughAssembler:
+    def push(self, sample):
+        return [sample]
+
+    def finish(self, *, drop_last=False):
+        return []
+
+    def state_dict(self):
+        return {}
+
+    def load_state_dict(self, state):
+        assert state == {}
+
+    def identity(self):
+        return "mixed-prefetch-pass-through-v1"
+
+
+def _make_pass_through_assembler(_context):
+    return _PassThroughAssembler()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("exit_mode", ["consume", "replace", "error", "close"])
+def test_mixed_prefetch_closes_child_producers(tmp_path, monkeypatch, nested, exit_mode):
+    producers = []
+    original = _PrefetchAssembleIterator.__init__
+
+    def capture(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        producers.append(self)
+
+    monkeypatch.setattr(_PrefetchAssembleIterator, "__init__", capture)
+    base = _build_mixed_dataset(tmp_path)
+    children = {
+        source.name: source.dataset.assemble(
+            _make_pass_through_assembler,
+            prefetch=AssemblyPrefetch(max_samples=1, max_bytes=1, output_bytes=len),
+        )
+        for source in base._source
+    }
+    dataset = Dataset.from_source("mixed", sources=children, strategy="round_robin")
+    if nested:
+        dataset = Dataset.from_source("mixed", sources={"nested": dataset}, strategy="concat")
+
+    class Consumer:
+        def __init__(self):
+            self.count = 0
+
+        def push(self, _item):
+            self.count += 1
+            return self.count < 2
+
+        def finish(self):
+            return self.count
+
+    def fail(sample):
+        if sample["id"] == "jsonl-1":
+            raise ValueError("downstream failed")
+        return sample
+
+    try:
+        if exit_mode == "consume":
+            assert dataset.consume(lambda _: Consumer()) == 2
+        else:
+            if exit_mode == "error":
+                dataset = dataset.map(fail)
+            stream = iter(dataset)
+            next(stream)
+            next(stream)
+            if exit_mode == "replace":
+                iter(dataset).close()
+            elif exit_mode == "error":
+                with pytest.raises(ValueError, match="downstream failed"):
+                    next(stream)
+            else:
+                stream.close()
+        assert len(producers) >= 2
+        assert all(producer.thread is not None for producer in producers[:2])
+        assert all(producer.closed for producer in producers)
+        assert all(producer.thread is None or not producer.thread.is_alive() for producer in producers)
+    finally:
+        for producer in producers:
+            producer.close()
+
+
+def test_mixed_prefetch_resume_after_close_preserves_pending_outputs(tmp_path):
+    base = _build_mixed_dataset(tmp_path)
+    child = base.assemble(
+        _make_pass_through_assembler,
+        prefetch=AssemblyPrefetch(max_samples=1, max_bytes=1, output_bytes=len),
+    )
+    dataset = Dataset.from_source("mixed", sources={"nested": child}, strategy="concat")
+    stream = iter(dataset)
+    try:
+        next(stream)
+        checkpoint = pickle.loads(pickle.dumps(stream.state_dict()))
+        expected = list(stream)
+        stream.close()
+        assert stream.source._source_states[0].iterator.stages[0].closed
+        stream.load_state_dict(checkpoint)
+        assert list(stream) == expected
+    finally:
+        # Also clean up on the original implementation, which misses the child.
+        stream.source._source_states[0].iterator.close()
+        stream.close()
 
 
 def _build_mixed_dataset(

@@ -23,6 +23,7 @@ from .stages import (
     _ShuffleStage,
     _UnbatchStage,
 )
+from .stages.prefetch import AssemblyPrefetch
 from .torch_compat import TorchIterableDataset
 from .types import Assembler, Consumer, FingerprintProvider, SourceKind, StageSpec
 
@@ -185,19 +186,21 @@ class Dataset(TorchIterableDataset):
         factory: Callable[[RuntimeContext], Assembler[object, object]],
         *,
         drop_last: bool = False,
+        prefetch: AssemblyPrefetch | None = None,
     ) -> Dataset:
         """Append a stateful assembly stage.
 
         Args:
             factory: Callable that builds a fresh assembler for the runtime context.
             drop_last: Whether to discard the final incomplete batch.
+            prefetch: Optional background assembly with count and byte thresholds.
 
         Returns:
             A new object with the assemble stage appended."""
 
         spec = StageSpec(
             kind="assemble",
-            apply=_AssembleStage(factory=factory, context=self.context, drop_last=drop_last),
+            apply=_AssembleStage(factory=factory, context=self.context, drop_last=drop_last, prefetch=prefetch),
         )
         return self._append_stage(spec)
 
@@ -283,14 +286,20 @@ class Dataset(TorchIterableDataset):
 
         context = RuntimeContext.from_runtime(base=self.context)
         consumer = factory(context)
-        for item in DatasetIterator(self, context=context):
-            if consumer.push(item) is False:
-                break
+        iterator = DatasetIterator(self, context=context)
+        try:
+            for item in iterator:
+                if consumer.push(item) is False:
+                    break
+        finally:
+            iterator.close()
         return consumer.finish()
 
     def __iter__(self) -> Iterator[object]:
         """Materialize and run the full lazy pipeline."""
         warn_if_iterator_replaced(self._active_iter)
+        if self._active_iter is not None:
+            self._active_iter.close()
         iterator = DatasetIterator(self)
         object.__setattr__(self, "_active_iter", iterator)
         return iterator
