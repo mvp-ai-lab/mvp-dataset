@@ -73,6 +73,7 @@ class _ResumeTrackingDataset(TorchIterableDataset):
         batch_size: int | None,
         drop_last: bool,
         collate_fn: Callable[[list[object]], object] | None,
+        worker_limits: object | None = None,
     ) -> None:
         """Initialize the object."""
         self.dataset = dataset
@@ -83,6 +84,7 @@ class _ResumeTrackingDataset(TorchIterableDataset):
         self.batch_size = batch_size
         self.drop_last = drop_last
         self.collate_fn = collate_fn
+        self.worker_limits = worker_limits
 
     def __iter__(self) -> Iterator[_WorkerItem | _WorkerState | _WorkerPaused | _WorkerDone]:
         """Return the iterator object."""
@@ -105,22 +107,40 @@ class _ResumeTrackingDataset(TorchIterableDataset):
         del worker_state
         live_state = getattr(iterator, "live_state", None)
 
-        for item in self._iter_outputs(iterator):
-            yield _WorkerItem(worker_id=worker_id, item=item)
-            captured = 0
-            while snapshot_id := self.snapshot_request.value:
-                if snapshot_id != captured:
-                    if live_state is None:
-                        raise UnsupportedResume(
-                            "[UnsupportedResume] TorchLoader dataset iterator does not support live_state"
-                        )
-                    captured = snapshot_id
-                    yield _WorkerState(worker_id=worker_id, state=live_state(), snapshot_id=snapshot_id)
-                else:
-                    # Blocking here deadlocks an ordered DataLoader when this
-                    # worker's next task precedes another worker's state message.
+        outputs = iter(self._iter_outputs(iterator))
+        captured = 0
+        produced = 0
+        while True:
+            while True:
+                snapshot_id = self.snapshot_request.value
+                if snapshot_id:
+                    if snapshot_id != captured:
+                        if live_state is None:
+                            raise UnsupportedResume(
+                                "[UnsupportedResume] TorchLoader dataset iterator does not support live_state"
+                            )
+                        captured = snapshot_id
+                        yield _WorkerState(worker_id=worker_id, state=live_state(), snapshot_id=snapshot_id)
+                    else:
+                        # Blocking here deadlocks an ordered DataLoader when this
+                        # worker's next task precedes another worker's state message.
+                        yield _WorkerPaused(worker_id=worker_id)
+                elif self._is_rate_limited(worker_id, produced):
                     yield _WorkerPaused(worker_id=worker_id)
+                else:
+                    break
+            try:
+                item = next(outputs)
+            except StopIteration:
+                break
+            produced += 1
+            yield _WorkerItem(worker_id=worker_id, item=item)
         yield _WorkerDone(worker_id=worker_id, state={} if live_state is None else live_state())
+
+    def _is_rate_limited(self, worker_id: int, produced: int) -> bool:
+        if self.worker_limits is None:
+            return False
+        return produced >= self.worker_limits[worker_id]
 
     def release_worker_states(self) -> None:
         """Release this process's bootstrap references after a safe handoff."""

@@ -18,7 +18,7 @@ from ..core.resume import (
 )
 from ..core.torch_compat import TORCH_AVAILABLE, TorchDataLoader
 from ..core.types import Assembler
-from .iterator import _TorchLoaderIterator
+from .iterator import _normalize_loader_identity, _TorchLoaderIterator
 from .stages import (
     _LoaderAssembleStage,
     _LoaderBalanceStage,
@@ -177,6 +177,12 @@ class TorchLoader:
         """Share a snapshot generation; zero releases workers to produce data."""
         return mp.get_context(self._multiprocessing_context).Value("q", 0)
 
+    def _multiprocessing_worker_limits(self, initial_limits: list[int]) -> object:
+        """Share per-worker production limits so workers never outrun prefetch_factor."""
+        if self._num_workers == 0:
+            return list(initial_limits)
+        return mp.get_context(self._multiprocessing_context).Array("q", initial_limits)
+
     def _check_resume_supported(self) -> None:
         """Reject resume for unsupported loader configurations."""
         for index, stage in enumerate(self._stages):
@@ -201,7 +207,6 @@ class TorchLoader:
                 "batch_size": self._batch_size,
                 "pin_memory": self._pin_memory,
                 "persistent_workers": self._persistent_workers,
-                "prefetch_factor": self._prefetch_factor,
                 "multiprocessing_context": self._multiprocessing_context,
                 "collate_fn": identity(self._collate_fn),
                 "drop_last": self._drop_last,
@@ -219,7 +224,7 @@ class TorchLoader:
     def load_state_dict(self, blob: dict[str, object]) -> None:
         """Validate identity and stage pending live state on this loader."""
         expected_identity, state = parse_checkpoint(blob)
-        check_identity(expected_identity, self.identity())
+        check_identity(_normalize_loader_identity(expected_identity), self.identity())
         self._pending_state = state
 
     def load_live_state(self, state: object) -> None:
